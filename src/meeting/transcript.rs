@@ -670,10 +670,11 @@ fn wait_for_dictation() {
     }
 }
 
-/// Transcribes meeting chunks. In the app this borrows the dictation
-/// engine's loaded model between dictations, at utility QoS, so a meeting
-/// never loads a second copy. A process without an engine, such as the CLI,
-/// loads its own.
+/// Transcribes meeting chunks with the model the meeting started with. In the
+/// app this borrows the dictation engine's model between dictations, at
+/// utility QoS, whenever the engine holds that model, so a meeting never
+/// loads a second copy. Otherwise, as in the CLI or after dictation switched
+/// models, it loads its own.
 pub(super) struct ChunkModel {
     selection: TranscriptionSelection,
     owned: Option<Transcriber>,
@@ -710,26 +711,18 @@ impl ChunkModel {
         }
         let engine = crate::transcription::engine::TranscriptionEngine::shared();
         if let Some(engine) = &engine
-            && let Some(result) = Self::transcribe_shared(engine, samples)
+            && let Some(result) = Self::transcribe_shared(engine, &self.selection, samples)
         {
             self.owned = None;
             return result;
         }
-        // In the app, follow dictation's current choice, such as Apple Speech.
-        let selection = if engine.is_some() {
-            crate::app_settings::transcription_selection().1
-        } else {
-            self.selection.clone()
-        };
-        drop(engine);
-        if self
-            .owned
-            .as_ref()
-            .is_some_and(|model| !model.matches_selection(&selection))
-        {
-            self.owned = None;
-            self.unavailable = false;
+        if engine.is_some() && self.owned.is_none() && !self.unavailable {
+            tracing::info!(
+                model = ?self.selection.model,
+                "meeting transcription loads its own model: the dictation engine does not hold it"
+            );
         }
+        drop(engine);
         if self.unavailable {
             return Ok(Chunked::Unavailable(eyre!(
                 "meeting transcriber is unavailable"
@@ -738,7 +731,7 @@ impl ChunkModel {
         if crate::desktop::process_exit::quitting() {
             return Ok(Chunked::Unavailable(eyre!("Hex is quitting")));
         }
-        let model = match load_model(&mut self.owned, &selection) {
+        let model = match load_model(&mut self.owned, &self.selection) {
             Ok(model) => model,
             Err(error) => {
                 self.unavailable = true;
@@ -750,15 +743,20 @@ impl ChunkModel {
             .map(Chunked::Done)
     }
 
-    /// `None` when the engine has no GGUF model loaded.
+    /// `None` when the engine does not hold the meeting's GGUF `selection`,
+    /// such as after dictation switched models. Apple Speech works outside
+    /// this process, so a meeting keeps its own rather than queue dictation
+    /// behind it.
     fn transcribe_shared(
         engine: &crate::transcription::engine::TranscriptionEngine,
+        selection: &TranscriptionSelection,
         samples: &[f32],
     ) -> Option<Result<Chunked>> {
         let samples = samples.to_vec();
+        let selection = selection.clone();
         enum Shared {
             Busy,
-            NoModel,
+            OtherModel,
             Ran(Result<Transcript>),
         }
         let ran = engine.background(move |model| {
@@ -766,19 +764,19 @@ impl ChunkModel {
             if crate::transcription::engine::dictation_busy() {
                 return Shared::Busy;
             }
-            match engine_model(model) {
+            match crate::transcription::engine::held(model, &selection) {
                 Some(transcriber) => Shared::Ran(
                     crate::transcription::background_priority::at_background_priority(|| {
                         transcriber.transcribe_segments(samples)
                     }),
                 ),
-                None => Shared::NoModel,
+                None => Shared::OtherModel,
             }
         });
         match ran {
             Ok(None | Some(Shared::Busy)) => Some(Ok(Chunked::Preempted)),
             Ok(Some(Shared::Ran(result))) => Some(result.map(Chunked::Done)),
-            Ok(Some(Shared::NoModel)) | Err(_) => None,
+            Ok(Some(Shared::OtherModel)) | Err(_) => None,
         }
     }
 
@@ -793,22 +791,6 @@ impl ChunkModel {
             }
         }
     }
-}
-
-/// The engine's model when meetings can share it. Apple Speech runs outside
-/// this process, so a meeting keeps its own rather than queue dictation
-/// behind it.
-#[cfg(target_os = "macos")]
-fn engine_model(model: &mut crate::transcription::engine::Model) -> Option<&mut Transcriber> {
-    match model.active() {
-        Some(transcriber @ Transcriber::Gguf(_)) => Some(transcriber),
-        _ => None,
-    }
-}
-
-#[cfg(not(target_os = "macos"))]
-fn engine_model(model: &mut crate::transcription::engine::Model) -> Option<&mut Transcriber> {
-    Some(model)
 }
 
 /// What the rolling worker transcribes chunks with: [`ChunkModel`], or a
